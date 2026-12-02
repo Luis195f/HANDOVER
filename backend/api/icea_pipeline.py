@@ -13,6 +13,7 @@ from django.http import HttpRequest
 from django.utils import timezone
 
 from backend.api.models import IceaOutboundEvent, IceaPipelineEvent, IceaPipelineSnapshot
+from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked
 
 
 logger = logging.getLogger(__name__)
@@ -226,6 +227,8 @@ class IceaPipelineService:
         params: dict[str, str] | None = None,
         json_body: dict[str, str] | None = None,
     ) -> IceaRemoteResponse:
+        if icea_contract_blocked():
+            raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         if not self.settings.enabled:
             raise IceaPipelineConfigurationError("icea_pipeline_not_configured")
         if self.settings.validation_errors:
@@ -258,6 +261,8 @@ class IceaPipelineService:
         return IceaRemoteResponse(status_code=response.status_code, body_json=body_json)
 
     def _get_access_token(self) -> str:
+        if icea_contract_blocked():
+            raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         if self.settings.bearer_token:
             return self.settings.bearer_token
         if not self.settings.token_url:

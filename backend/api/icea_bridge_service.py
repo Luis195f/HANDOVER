@@ -16,6 +16,7 @@ from django.http import HttpRequest
 from django.utils import timezone
 
 from backend.api.clinical_storage import ClinicalBundleStorageError, decrypt_bundle_document
+from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked
 from backend.api.icea_payload_mapper import CONTRACT_VERSION, SOURCE, build_icea_bridge_payload, compute_payload_hash
 from backend.api.icea_pipeline import (
     IceaPipelineConfigurationError,
@@ -911,6 +912,8 @@ class IceaBridgeRemoteService:
         self.pipeline_service = pipeline_service or IceaPipelineService()
 
     def submit_score(self, bridge_request: IceaBridgeRequest) -> IceaBridgeRemoteResponse:
+        if icea_contract_blocked():
+            raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         return self._request(
             'POST',
             self.settings.score_path,
@@ -919,6 +922,8 @@ class IceaBridgeRemoteService:
         )
 
     def get_status(self, bridge_request: IceaBridgeRequest) -> IceaBridgeRemoteResponse:
+        if icea_contract_blocked():
+            raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         if not self.settings.has_remote_status:
             raise IceaPipelineConfigurationError('icea_bridge_status_not_configured')
         return self._request(
@@ -942,6 +947,8 @@ class IceaBridgeRemoteService:
         json_body: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> IceaBridgeRemoteResponse:
+        if icea_contract_blocked():
+            raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         if not self.settings.enabled:
             raise IceaPipelineConfigurationError('icea_bridge_disabled')
         if not path:
@@ -974,6 +981,8 @@ class IceaBridgeRemoteService:
 
 
 def attempt_icea_bridge_delivery(bridge_request: IceaBridgeRequest, *, force: bool = False) -> IceaBridgeDeliveryResult:
+    if icea_contract_blocked():
+        return IceaBridgeDeliveryResult(delivered=False, status='blocked', detail=ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     settings = load_icea_bridge_settings()
     bridge_request = expire_icea_bridge_request_if_due(_current_bridge_request(bridge_request.id) or bridge_request)
     if not settings.enabled or not settings.allows_mode(bridge_request.scoring_mode):
@@ -1107,6 +1116,8 @@ def attempt_icea_bridge_delivery(bridge_request: IceaBridgeRequest, *, force: bo
 
 
 def refresh_icea_bridge_request(bridge_request: IceaBridgeRequest) -> IceaBridgeDeliveryResult:
+    if icea_contract_blocked():
+        return IceaBridgeDeliveryResult(delivered=False, status='blocked', detail=ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     bridge_request = expire_icea_bridge_request_if_due(_current_bridge_request(bridge_request.id) or bridge_request)
     settings = load_icea_bridge_settings()
     if not settings.enabled or bridge_request.status not in {
@@ -1149,6 +1160,8 @@ def refresh_icea_bridge_request(bridge_request: IceaBridgeRequest) -> IceaBridge
 
 
 def deliver_icea_bridge_request(bridge_request_id: int, *, force: bool = False) -> IceaBridgeDeliveryResult:
+    if icea_contract_blocked():
+        return IceaBridgeDeliveryResult(delivered=False, status='blocked', detail=ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     bridge_request = IceaBridgeRequest.objects.filter(id=bridge_request_id).first()
     if bridge_request is None:
         return IceaBridgeDeliveryResult(delivered=False, status='missing', detail='not_found')
@@ -1493,6 +1506,8 @@ def _resolve_in_thread(
 
 
 def schedule_icea_bridge_delivery(bridge_request_id: int, *, force: bool = False, delay_seconds: float = 0.0) -> None:
+    if icea_contract_blocked():
+        return
     if _running_tests():
         deliver_icea_bridge_request(bridge_request_id, force=force or delay_seconds > 0)
         return

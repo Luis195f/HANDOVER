@@ -1,5 +1,45 @@
 # Puente analitico HANDOVER -> ICEA+
 
+## C20A: seudonimizacion candidata local
+
+El esquema añade `patient_key` anulable e indexado a `IceaOutboundEvent`,
+`IceaBridgeRequest` e `IceaPipelineSnapshot`. La migración `0022` solo añade
+columnas: se aplica sin clave y conserva IDs, payloads, hashes y recibos
+históricos. El comando `backfill_icea_patient_keys` es **manual** y dry-run por
+defecto; `--apply` rellena solo claves nulas cuya identidad almacenada es
+válida y, en outbox/bridge, coincide con el payload original. No cambia
+payloads ni estados de entrega. Ensayarlo en tests no acredita un backfill de
+staging.
+
+`ICEA_PATIENT_KEY_HMAC_KEY` es material exclusivo del backend: base64url de al
+menos 32 bytes aleatorios. La clave y el ID directo se combinan con
+HMAC-SHA256 y el dominio `HANDOVER/ICEA/patient/v1`; el resultado es
+`icea1_` más 64 caracteres hexadecimales. La longitud no prueba entropía.
+Sin clave válida o identidad verificable no se construye la fila candidata.
+Rotar la clave requiere una transición gobernada: cambiarla sin reconciliar
+fragmentaría las series longitudinales.
+
+`build_candidate_scoring_row` es una proyección allowlist local, desconectada
+del sender activo. Sus `row_id` y `episode_id` se derivan con dominios HMAC
+separados; `patient_key` permite agrupar filas del mismo paciente sin incluir el ID
+directo en `lineage`, referencias o identificadores compuestos. El webhook,
+refresh remoto, pipeline, ETL y confirmación FHIR **no cambian** en C20A.
+Los reintentos legacy con payload directo siguen requiriendo reconciliación
+antes de cualquier futura sustitución; no se reenvían ni reprocesan aquí.
+
+## C20B: contencion de salida remota
+
+Mientras los contratos receptores no estén verificados, el webhook/outbox, el
+envío y refresh del bridge y las consultas/acciones remotas del pipeline
+devuelven `icea_receiver_contract_unverified` sin solicitar credenciales ni
+emitir HTTP. El bloqueo es fijo y no depende de los flags ICEA previos, de
+`force` ni del entorno de pruebas. No convierte una operación en enviada,
+fallida o confirmada, no incrementa intentos y no programa reintentos nuevos.
+Las lecturas locales y la confirmación clínica FHIR conservan su contrato.
+Las tareas locales de vencimiento y retención siguen aplicándose a registros
+anteriores; no implican un nuevo intento remoto. No se ha habilitado el scoring
+candidato de C20A ni conciliado ningún payload legacy.
+
 ## Objetivo
 
 HANDOVER construye y entrega un payload analitico trazable hacia ICEA+ **solo despues** de confirmar con exito la transaccion clinica FHIR. El calculo analitico sigue viviendo en ICEA+; HANDOVER no duplica el motor matematico.

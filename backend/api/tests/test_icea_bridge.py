@@ -11,6 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 from backend.api.clinical_storage import ENCRYPTED_BUNDLE_MARKER
+from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED
 
 from backend.api.icea_bridge_service import (
     REMOTE_STATUS_TIMEOUT_ERROR,
@@ -21,6 +22,7 @@ from backend.api.icea_bridge_service import (
     _mark_failed,
     _normalize_remote_payload,
     _persist_bridge_request_update,
+    IceaBridgeRemoteService,
     attempt_icea_bridge_delivery,
     deliver_icea_bridge_request,
     expire_icea_bridge_request,
@@ -729,21 +731,56 @@ class IceaBridgeServiceTests(TestCase):
         )
         bridge_request.refresh_from_db()
 
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_ACCEPTED)
-        self.assertEqual(bridge_request.last_http_status, 202)
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertIsNone(bridge_request.last_http_status)
         self.assertTrue(bridge_request.payload_hash)
         self.assertTrue(bridge_request.idempotency_key.startswith('req-bridge-001:immediate_provisional:'))
-        self.assertEqual(mock_request.call_args.kwargs['headers']['Idempotency-Key'], bridge_request.idempotency_key)
-        self.assertTrue(mock_request.call_args.args[1].endswith('/api/v1/icea-plus/score/'))
-        self.assertEqual(mock_request.call_args.kwargs['json']['model_id'], MODEL_ID)
-        self.assertFalse(mock_request.call_args.kwargs['json']['from_db'])
-        self.assertEqual(mock_request.call_args.kwargs['json']['grain'], 'window')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['unit_code'], 'icu-a')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['unit_id'], 'icu-a')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['start_dt'], '2026-03-08T07:00:00Z')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['end_dt'], '2026-03-08T15:00:00Z')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['patient_key'], 'pat-bridge-001')
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['lineage']['bridge_request_id'], bridge_request.bridge_request_id)
+        self.assertEqual(bridge_request.attempts, 0)
+        mock_request.assert_not_called()
+        candidate = _build_icea_plus_score_request(bridge_request, load_icea_bridge_settings())
+        self.assertEqual(candidate['model_id'], MODEL_ID)
+        self.assertFalse(candidate['from_db'])
+        self.assertEqual(candidate['grain'], 'window')
+        self.assertEqual(candidate['rows'][0]['unit_code'], 'icu-a')
+        self.assertEqual(candidate['rows'][0]['unit_id'], 'icu-a')
+        self.assertEqual(candidate['rows'][0]['start_dt'], '2026-03-08T07:00:00Z')
+        self.assertEqual(candidate['rows'][0]['end_dt'], '2026-03-08T15:00:00Z')
+        self.assertEqual(candidate['rows'][0]['lineage']['bridge_request_id'], bridge_request.bridge_request_id)
+
+    @patch.dict(os.environ, {
+        'ENABLE_ICEA_BRIDGE': 'true',
+        'ENABLE_ICEA_IMMEDIATE_SCORING': 'true',
+        'ICEA_API_BASE_URL': 'https://icea.example',
+        'ICEA_API_BEARER_TOKEN': 'synthetic-token',
+        'ICEA_BRIDGE_MODEL_ID': MODEL_ID,
+        'ICEA_BRIDGE_STATUS_PATH': '/api/v1/icea-plus/status/',
+    }, clear=False)
+    @patch('backend.api.icea_pipeline.IceaPipelineService._get_access_token')
+    @patch('backend.api.icea_bridge_service.httpx.request')
+    def test_force_replay_refresh_and_direct_client_block_before_token_or_http(self, http, token):
+        bridge_request = enqueue_icea_bridge_request_for_bundle_record(
+            record=self.record, scoring_mode=IceaBridgeRequest.SCORING_MODE_IMMEDIATE,
+        )
+        bridge_request.refresh_from_db()
+        original = (bridge_request.status, bridge_request.attempts, bridge_request.payload_json,
+                    bridge_request.payload_hash, bridge_request.idempotency_key, bridge_request.remote_refs_json)
+        self.assertEqual(attempt_icea_bridge_delivery(bridge_request, force=True).detail,
+                         ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(deliver_icea_bridge_request(bridge_request.id, force=True).detail,
+                         ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(refresh_icea_bridge_request(bridge_request).detail,
+                         ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        service = IceaBridgeRemoteService()
+        from backend.api.icea_pipeline import IceaPipelineConfigurationError
+        with self.assertRaisesRegex(IceaPipelineConfigurationError, ICEA_RECEIVER_CONTRACT_UNVERIFIED):
+            service.submit_score(bridge_request)
+        with self.assertRaisesRegex(IceaPipelineConfigurationError, ICEA_RECEIVER_CONTRACT_UNVERIFIED):
+            service.get_status(bridge_request)
+        bridge_request.refresh_from_db()
+        self.assertEqual((bridge_request.status, bridge_request.attempts, bridge_request.payload_json,
+                          bridge_request.payload_hash, bridge_request.idempotency_key, bridge_request.remote_refs_json), original)
+        token.assert_not_called()
+        http.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -791,11 +828,18 @@ class IceaBridgeServiceTests(TestCase):
         )
         bridge_request.refresh_from_db()
 
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_SCORED)
-        self.assertTrue(bridge_request.provisional)
-        self.assertEqual(bridge_request.formula_version, 'icea_plus_v1')
-        self.assertEqual(bridge_request.score_summary_json['score'], 82.0)
-        self.assertEqual(bridge_request.score_summary_json['rowStatus'], 'provisional')
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertIsNone(bridge_request.score_summary_json)
+        self.assertEqual(bridge_request.attempts, 0)
+        mock_request.assert_not_called()
+        parsed = _normalize_remote_payload(
+            remote.json.return_value,
+            bridge_request=bridge_request,
+            http_status=200,
+            stale_after_seconds=60,
+        )
+        self.assertEqual(parsed['formulaVersion'], 'icea_plus_v1')
+        self.assertEqual(parsed['scoreSummaryStorage']['score'], 82.0)
 
     @patch.dict(
         os.environ,
@@ -816,9 +860,10 @@ class IceaBridgeServiceTests(TestCase):
         )
         bridge_request.refresh_from_db()
 
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_FAILED)
-        self.assertGreaterEqual(bridge_request.attempts, 1)
-        self.assertEqual(bridge_request.last_error, 'ConnectTimeout')
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.attempts, 0)
+        self.assertEqual(bridge_request.last_error, '')
+        _mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -861,19 +906,19 @@ class IceaBridgeServiceTests(TestCase):
         bridge_request.refresh_from_db()
         serialized = serialize_bridge_request(bridge_request)
 
-        self.assertEqual(result.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(result.status, 'blocked')
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
-        self.assertEqual(bridge_request.attempts, 1)
-        self.assertEqual(bridge_request.last_error, 'ConnectTimeout')
+        self.assertEqual(bridge_request.attempts, 0)
+        self.assertEqual(bridge_request.last_error, '')
         self.assertEqual(bridge_request.idempotency_key, original_idempotency_key)
-        self.assertIsNotNone(bridge_request.next_retry_at)
+        self.assertIsNone(bridge_request.next_retry_at)
         self.assertFalse(serialized['terminal'])
-        self.assertTrue(serialized['retryScheduled'])
+        self.assertFalse(serialized['retryScheduled'])
         self.assertEqual(serialized['requestId'], self.record.request_id)
         self.assertEqual(serialized['idempotencyKey'], original_idempotency_key)
-        mock_schedule.assert_called_once()
-        self.assertEqual(mock_schedule.call_args.args[0], bridge_request.id)
-        self.assertIn('delay_seconds', mock_schedule.call_args.kwargs)
+        mock_schedule.assert_not_called()
+        _mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -896,14 +941,14 @@ class IceaBridgeServiceTests(TestCase):
         bridge_request.refresh_from_db()
         serialized = serialize_bridge_request(bridge_request)
 
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_FAILED)
-        self.assertEqual(bridge_request.attempts, 2)
-        self.assertEqual(bridge_request.last_error, 'ConnectTimeout')
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.attempts, 0)
+        self.assertEqual(bridge_request.last_error, '')
         self.assertIsNone(bridge_request.next_retry_at)
-        self.assertTrue(serialized['terminal'])
+        self.assertFalse(serialized['terminal'])
         self.assertFalse(serialized['retryScheduled'])
-        self.assertEqual(serialized['lastError'], 'ConnectTimeout')
-        self.assertEqual(mock_request.call_count, 2)
+        self.assertIsNone(serialized['lastError'])
+        mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -932,13 +977,13 @@ class IceaBridgeServiceTests(TestCase):
         )
         bridge_request.refresh_from_db()
 
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_FAILED)
-        self.assertEqual(bridge_request.attempts, 2)
-        self.assertEqual(bridge_request.last_http_status, 503)
-        self.assertEqual(bridge_request.last_error, 'temporarily unavailable')
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.attempts, 0)
+        self.assertIsNone(bridge_request.last_http_status)
+        self.assertEqual(bridge_request.last_error, '')
         self.assertIsNone(bridge_request.next_retry_at)
-        self.assertTrue(serialize_bridge_request(bridge_request)['terminal'])
-        self.assertEqual(mock_request.call_count, 2)
+        self.assertFalse(serialize_bridge_request(bridge_request)['terminal'])
+        mock_request.assert_not_called()
 
     def test_expire_accepted_request_marks_stale_terminal_without_overwriting_traceability(self):
         bridge_request = IceaBridgeRequest.objects.create(
@@ -1036,10 +1081,10 @@ class IceaBridgeServiceTests(TestCase):
         result = refresh_icea_bridge_request(bridge_request)
         bridge_request.refresh_from_db()
 
-        self.assertEqual(result.status, IceaBridgeRequest.STATUS_STALE)
-        self.assertEqual(result.detail, REMOTE_STATUS_TIMEOUT_ERROR)
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_STALE)
-        self.assertEqual(bridge_request.last_error, REMOTE_STATUS_TIMEOUT_ERROR)
+        self.assertEqual(result.status, 'blocked')
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_PENDING)
+        self.assertEqual(bridge_request.last_error, '')
         mock_request.assert_not_called()
 
     @patch.dict(
@@ -1077,9 +1122,9 @@ class IceaBridgeServiceTests(TestCase):
         result = deliver_icea_bridge_request(bridge_request.id)
         bridge_request.refresh_from_db()
 
-        self.assertEqual(result.status, IceaBridgeRequest.STATUS_STALE)
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_STALE)
-        self.assertEqual(bridge_request.last_error, REMOTE_STATUS_TIMEOUT_ERROR)
+        self.assertEqual(result.status, 'blocked')
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_ACCEPTED)
+        self.assertEqual(bridge_request.last_error, '')
         mock_request.assert_not_called()
 
     @patch.dict(
@@ -1143,12 +1188,12 @@ class IceaBridgeServiceTests(TestCase):
         result = attempt_icea_bridge_delivery(stale_worker_request)
         refreshed.refresh_from_db()
 
-        self.assertEqual(result.status, IceaBridgeRequest.STATUS_ACCEPTED)
-        self.assertEqual(refreshed.status, IceaBridgeRequest.STATUS_ACCEPTED)
+        self.assertEqual(result.status, 'blocked')
+        self.assertEqual(refreshed.status, IceaBridgeRequest.STATUS_QUEUED)
         self.assertEqual(mock_schedule.call_count, 1)
-        self.assertEqual(mock_request.call_args.kwargs['headers']['Idempotency-Key'], refreshed.idempotency_key)
-        self.assertNotEqual(mock_request.call_args.kwargs['headers']['Idempotency-Key'], stale_worker_request.idempotency_key)
-        self.assertEqual(mock_request.call_args.kwargs['json']['rows'][0]['documented_medication_count'], 2.0)
+        self.assertNotEqual(refreshed.idempotency_key, stale_worker_request.idempotency_key)
+        self.assertEqual(refreshed.attempts, 0)
+        mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -1189,13 +1234,14 @@ class IceaBridgeServiceTests(TestCase):
 
         result = attempt_icea_bridge_delivery(stale_worker_request)
         current = IceaBridgeRequest.objects.get(id=initial.id)
-        self.assertEqual(result.detail, 'stale_delivery_ignored')
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
         self.assertEqual(current.status, IceaBridgeRequest.STATUS_QUEUED)
-        self.assertNotEqual(current.payload_hash, stale_worker_request.payload_hash)
+        self.assertEqual(current.payload_hash, stale_worker_request.payload_hash)
         self.assertIsNone(current.remote_refs_json)
         self.assertIsNone(current.received_at)
         self.assertEqual(current.attempts, 0)
-        self.assertEqual(mock_schedule.call_count, 2)
+        self.assertEqual(mock_schedule.call_count, 1)
+        mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -1287,13 +1333,14 @@ class IceaBridgeServiceTests(TestCase):
         result = refresh_icea_bridge_request(stale_refresh_request)
 
         current = IceaBridgeRequest.objects.get(id=initial.id)
-        self.assertEqual(result.detail, 'stale_delivery_ignored')
-        self.assertEqual(current.status, IceaBridgeRequest.STATUS_QUEUED)
-        self.assertNotEqual(current.payload_hash, stale_refresh_request.payload_hash)
-        self.assertIsNone(current.remote_refs_json)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(current.status, IceaBridgeRequest.STATUS_PENDING)
+        self.assertEqual(current.payload_hash, stale_refresh_request.payload_hash)
+        self.assertEqual(current.remote_refs_json, {'jobId': 'job-old-run'})
         self.assertIsNone(current.last_http_status)
         self.assertIsNone(current.received_at)
-        self.assertEqual(mock_schedule.call_count, 2)
+        self.assertEqual(mock_schedule.call_count, 1)
+        mock_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -2199,7 +2246,9 @@ class IceaBridgeTransactionFlowTests(TestCase):
         self.assertEqual(HandoverBundleRecord.objects.filter(request_id='req-bridge-001').count(), 1)
         bridge_request = IceaBridgeRequest.objects.get(request_id='req-bridge-001')
         self.assertEqual(bridge_request.bundle_id, 'bundle-bridge-001')
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_ACCEPTED)
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.attempts, 0)
+        mock_bridge_request.assert_not_called()
         self.assertEqual(bridge_request.payload_json['contextualSignal']['contract_version'], 'handover-icea-context-v1')
         self.assertEqual(bridge_request.payload_json['contextualSignal']['profile_id'], 'critical-care')
         self.assertEqual(bridge_request.payload_json['governance']['displayPolicy'], 'shadow_aggregated_no_individual_score')
@@ -2225,9 +2274,10 @@ class IceaBridgeTransactionFlowTests(TestCase):
 
         self.assertEqual(response.status_code, 201)
         bridge_request = IceaBridgeRequest.objects.get(request_id='req-bridge-002')
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_FAILED)
-        self.assertEqual(bridge_request.last_error, 'ConnectTimeout')
-        self.assertTrue(serialize_bridge_request(bridge_request)['lastError'])
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.last_error, '')
+        self.assertEqual(bridge_request.attempts, 0)
+        _mock_bridge_request.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -2372,7 +2422,9 @@ class IceaBridgeTransactionFlowTests(TestCase):
 
         self.assertEqual(response.status_code, 201)
         bridge_request = IceaBridgeRequest.objects.get(request_id='req-bridge-shadow')
-        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_ACCEPTED)
+        self.assertEqual(bridge_request.status, IceaBridgeRequest.STATUS_QUEUED)
+        self.assertEqual(bridge_request.attempts, 0)
+        mock_bridge_request.assert_not_called()
         self.assertEqual(bridge_request.payload_json['governance']['displayPolicy'], 'shadow_aggregated_no_individual_score')
 
 
