@@ -8,6 +8,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from backend.api.models import IceaPipelineEvent, IceaPipelineSnapshot
+from backend.api.icea_pipeline import IceaPipelineConfigurationError, IceaPipelineService
 
 
 class IceaPipelineApiTests(TestCase):
@@ -37,6 +38,21 @@ class IceaPipelineApiTests(TestCase):
         }
         payload.update(overrides)
         return IceaPipelineSnapshot.objects.create(**payload)
+
+    @patch.dict("os.environ", {"ICEA_API_BASE_URL": "https://icea.example", "ICEA_API_BEARER_TOKEN": "synthetic"})
+    @patch("backend.api.icea_pipeline.httpx.request")
+    @patch("backend.api.icea_pipeline.httpx.post")
+    def test_direct_remote_queries_and_actions_block_before_token_and_http(self, token, http):
+        service = IceaPipelineService()
+        for operation in (
+            lambda: service.get_status({"requestId": "synthetic"}),
+            lambda: service.run_action("normalize", {"requestId": "synthetic"}),
+            lambda: service._get_access_token(),
+        ):
+            with self.assertRaisesRegex(IceaPipelineConfigurationError, "icea_receiver_contract_unverified"):
+                operation()
+        token.assert_not_called()
+        http.assert_not_called()
 
     def test_status_requires_admin_or_supervisor(self):
         self._create_snapshot()
@@ -113,7 +129,7 @@ class IceaPipelineApiTests(TestCase):
         payload = response.json()
         self.assertEqual(payload["snapshot"]["requestId"], "req-icea-001")
         self.assertEqual(payload["snapshot"]["visibleStatus"], "accepted")
-        self.assertEqual(payload["remoteError"]["code"], "icea_pipeline_not_configured")
+        self.assertEqual(payload["remoteError"]["code"], "icea_receiver_contract_unverified")
 
     @patch.dict(
         "os.environ",
@@ -225,9 +241,10 @@ class IceaPipelineApiTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         snapshot = IceaPipelineSnapshot.objects.get(request_id="req-icea-001")
-        self.assertEqual(snapshot.visible_status, "running")
-        self.assertEqual(snapshot.last_stage, "normalize")
-        self.assertEqual(response.json()["snapshot"]["stageStatuses"]["normalize"]["status"], "running")
+        self.assertEqual(snapshot.visible_status, "accepted")
+        self.assertEqual(snapshot.last_stage, "handover")
+        self.assertEqual(response.json()["remoteError"]["code"], "icea_receiver_contract_unverified")
+        mock_request.assert_not_called()
 
     def test_events_endpoint_filters_by_unit(self):
         snapshot = self._create_snapshot()
@@ -343,12 +360,10 @@ class IceaPipelineApiTests(TestCase):
 
         response = self.client.post(self.normalize_url, data={"requestId": "req-icea-001"}, format="json")
 
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertEqual(payload["action"], "normalize")
-        self.assertEqual(payload["snapshot"]["lastStage"], "normalize")
-        self.assertEqual(payload["snapshot"]["visibleStatus"], "succeeded")
-        self.assertTrue(IceaPipelineEvent.objects.filter(stage="normalize", status="succeeded").exists())
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "icea_receiver_contract_unverified")
+        self.assertFalse(IceaPipelineEvent.objects.filter(stage="normalize", status="succeeded").exists())
+        mock_request.assert_not_called()
 
     def test_normalize_action_request_id_cannot_be_whitelisted_by_query_unit(self):
         self._create_snapshot(unit_id="ward-z")
@@ -405,8 +420,9 @@ class IceaPipelineApiTests(TestCase):
             format="json",
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["snapshot"]["unitId"], "icu-a")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "icea_receiver_contract_unverified")
+        mock_request.assert_not_called()
 
     @patch.dict(
         "os.environ",
@@ -423,8 +439,9 @@ class IceaPipelineApiTests(TestCase):
 
         response = self.client.post(self.normalize_url, data={"requestId": "req-icea-001"}, format="json")
 
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json()["code"], "icea_transport_error")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "icea_receiver_contract_unverified")
+        _mock_request.assert_not_called()
 
     @patch.dict(
         "os.environ",
@@ -449,13 +466,9 @@ class IceaPipelineApiTests(TestCase):
 
         response = self.client.post(self.refresh_summary_url, data={"unitId": "icu-a"}, format="json")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(
-            IceaPipelineEvent.objects.filter(
-                unit_id="icu-a",
-                stage="dashboard-summary",
-                status="succeeded",
-            ).exists()
-        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "icea_receiver_contract_unverified")
+        self.assertFalse(IceaPipelineEvent.objects.filter(unit_id="icu-a", stage="dashboard-summary").exists())
+        mock_request.assert_not_called()
 
 

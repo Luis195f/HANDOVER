@@ -17,6 +17,17 @@ from backend.audit.utils import canonical_json
 
 logger = logging.getLogger(__name__)
 DEFAULT_RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+ICEA_RECEIVER_CONTRACT_UNVERIFIED = 'icea_receiver_contract_unverified'
+ICEA_RECEIVER_CONTRACT_VERIFIED = False  # C20B: no environment or client override.
+
+
+def icea_contract_blocked() -> bool:
+    return not ICEA_RECEIVER_CONTRACT_VERIFIED
+
+
+def require_icea_receiver_contract() -> None:
+    if icea_contract_blocked():
+        raise IceaClientConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
 
 
 def _post_to_icea(*args, **kwargs):
@@ -283,6 +294,7 @@ def send_icea_webhook(
     settings_obj: IceaWebhookSettings,
     idempotency_key: str,
 ) -> IceaClientResponse:
+    require_icea_receiver_contract()
     prepared = prepare_icea_request(payload, settings_obj=settings_obj, idempotency_key=idempotency_key)
     start = time.monotonic()
 

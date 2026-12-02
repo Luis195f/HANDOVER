@@ -13,6 +13,7 @@ from backend.api.icea_shadow_verification import (
     PASS,
     _load_synthetic_fixture,
     _synthetic_fixture_reason,
+    _validate_remote_response,
     verify_synthetic_icea_shadow_bridge,
 )
 
@@ -65,6 +66,20 @@ def shadow_response(*, status: str = "shadow_only") -> dict:
 
 
 class IceaShadowVerificationTests(SimpleTestCase):
+    def _verify_blocked(self):
+        with patch("backend.api.icea_pipeline.IceaPipelineService._get_access_token") as token, \
+             patch("backend.api.icea_shadow_verification.IceaBridgeRequest.save") as save:
+            result = verify_synthetic_icea_shadow_bridge()
+        token.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(result["status"], NOT_VERIFIED)
+        self.assertFalse(result["transport"]["reached_icea"])
+        self.assertIsNone(result["transport"]["http_status"])
+        transport = next(check for check in result["checks"] if check["name"] == "icea_transport")
+        self.assertEqual(transport["status"], NOT_VERIFIED)
+        self.assertIn("icea_receiver_contract_unverified", transport["reason"])
+        return result
+
     def test_fixed_fixture_is_explicitly_synthetic_and_valid_for_the_builder(self):
         bundle = _load_synthetic_fixture()
 
@@ -75,71 +90,57 @@ class IceaShadowVerificationTests(SimpleTestCase):
         self.assertEqual(bundle["type"], "transaction")
 
     @patch("backend.api.icea_bridge_service.httpx.request")
-    def test_pass_builds_real_feature_contract_and_confirms_shadow_safety(self, mock_request):
-        mock_request.return_value = httpx.Response(200, json=shadow_response())
-
+    def test_local_feature_contract_is_valid_but_receiver_remains_unverified(self, mock_request):
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            result = self._verify_blocked()
 
-        self.assertEqual(result["status"], PASS)
         self.assertTrue(result["fixture"]["synthetic"])
-        self.assertTrue(result["transport"]["reached_icea"])
-        self.assertEqual(result["transport"]["http_status"], 200)
         self.assertEqual(result["contract"]["contract_version"], "handover-icea-feature-v1")
         self.assertEqual(result["contract"]["source_repo"], "Luis195f/HANDOVER")
         self.assertTrue(result["contract"]["shadow_mode"])
         self.assertTrue(result["contract"]["non_individual_use"])
-        self.assertTrue(all(result["governance"].values()))
         self.assertEqual(result["idempotency"]["handover_retry"], PASS)
         self.assertEqual(result["idempotency"]["receiver_replay"], NOT_VERIFIED)
-
-        request_kwargs = mock_request.call_args.kwargs
-        posted = request_kwargs["json"]
-        self.assertEqual(posted["contract_version"], "handover-icea-feature-v1")
-        self.assertEqual(posted["source_repo"], "Luis195f/HANDOVER")
-        self.assertTrue(posted["shadow_mode"])
-        self.assertTrue(posted["non_individual_use"])
-        self.assertFalse(posted["from_db"])
-        self.assertEqual(posted["rows"][0]["contract_version"], "handover-icea-feature-v1")
-        self.assertEqual(posted["rows"][0]["source_repo"], "Luis195f/HANDOVER")
-        self.assertTrue(posted["rows"][0]["shadow_mode"])
-        self.assertTrue(posted["rows"][0]["non_individual_use"])
-        self.assertTrue(request_kwargs["headers"]["Idempotency-Key"])
-        self.assertEqual(request_kwargs["headers"]["Authorization"], "Bearer synthetic-test-token")
+        self.assertFalse(any(result["governance"].values()))
+        self.assertEqual(next(check for check in result["checks"] if check["name"] == "feature_contract_build")["status"], PASS)
+        checks, governance = _validate_remote_response(shadow_response())
+        self.assertFalse(any(check["status"] == FAIL for check in checks))
+        self.assertTrue(all(governance.values()))
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
     def test_contract_mismatch_is_fail_with_explainable_reason(self, mock_request):
-        mock_request.return_value = httpx.Response(200, json=shadow_response(status="contract_mismatch"))
-
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            self._verify_blocked()
 
-        self.assertEqual(result["status"], FAIL)
-        failed_checks = {check["name"]: check for check in result["checks"] if check["status"] == FAIL}
+        checks, _ = _validate_remote_response(shadow_response(status="contract_mismatch"))
+        failed_checks = {check["name"]: check for check in checks if check["status"] == FAIL}
         self.assertIn("receiver_accepted_feature_contract", failed_checks)
         self.assertIn("contract_mismatch", failed_checks["receiver_accepted_feature_contract"]["reason"])
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
     def test_insufficient_evidence_is_analytic_not_verified_not_contract_failure(self, mock_request):
-        mock_request.return_value = httpx.Response(200, json=shadow_response(status="insufficient_evidence"))
-
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            self._verify_blocked()
 
-        self.assertEqual(result["status"], NOT_VERIFIED)
+        checks, _ = _validate_remote_response(shadow_response(status="insufficient_evidence"))
         contract_check = next(
-            check for check in result["checks"] if check["name"] == "receiver_accepted_feature_contract"
+            check for check in checks if check["name"] == "receiver_accepted_feature_contract"
         )
         analytic_check = next(
-            check for check in result["checks"] if check["name"] == "receiver_shadow_result_status"
+            check for check in checks if check["name"] == "receiver_shadow_result_status"
         )
         self.assertEqual(contract_check["status"], PASS)
         self.assertEqual(analytic_check["status"], NOT_VERIFIED)
         self.assertIn("valid analytic non-scoring result", analytic_check["reason"])
-        self.assertFalse(any(check["status"] == FAIL for check in result["checks"]))
+        self.assertFalse(any(check["status"] == FAIL for check in checks))
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
     def test_recognized_individual_score_aliases_are_fail(self, mock_request):
+        with patch.dict(os.environ, BRIDGE_ENV, clear=False):
+            self._verify_blocked()
         cases = (
             ("score_summary", "root", {"score": 72.4}),
             ("scoreSummary", "root", {"score": 72.4}),
@@ -155,32 +156,30 @@ class IceaShadowVerificationTests(SimpleTestCase):
                 unsafe_body = shadow_response()
                 target = unsafe_body if location == "root" else unsafe_body["results"][0]
                 target[score_key] = numeric_value
-                mock_request.return_value = httpx.Response(200, json=unsafe_body)
-
-                with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-                    result = verify_synthetic_icea_shadow_bridge()
-
-                self.assertEqual(result["status"], FAIL)
-                self.assertFalse(result["governance"]["no_individual_result"])
+                checks, governance = _validate_remote_response(unsafe_body)
+                self.assertFalse(governance["no_individual_result"])
                 self.assertIn(
                     "no_individual_result",
-                    {check["name"] for check in result["checks"] if check["status"] == FAIL},
+                    {check["name"] for check in checks if check["status"] == FAIL},
                 )
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
     def test_numeric_value_outside_score_context_is_not_rejected(self, mock_request):
         safe_body = shadow_response()
         safe_body["metadata"] = {"value": 1}
-        mock_request.return_value = httpx.Response(200, json=safe_body)
-
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            self._verify_blocked()
 
-        self.assertEqual(result["status"], PASS)
-        self.assertTrue(result["governance"]["no_individual_result"])
+        checks, governance = _validate_remote_response(safe_body)
+        self.assertFalse(any(check["status"] == FAIL for check in checks))
+        self.assertTrue(governance["no_individual_result"])
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
     def test_forbidden_non_individual_response_fields_are_fail(self, mock_request):
+        with patch.dict(os.environ, BRIDGE_ENV, clear=False):
+            self._verify_blocked()
         cases = (
             ("rank", "no_individual_ranking"),
             ("ranking", "no_individual_ranking"),
@@ -199,42 +198,31 @@ class IceaShadowVerificationTests(SimpleTestCase):
             with self.subTest(forbidden_key=forbidden_key):
                 unsafe_body = shadow_response()
                 unsafe_body["results"][0][forbidden_key] = {"synthetic": True}
-                mock_request.return_value = httpx.Response(200, json=unsafe_body)
-
-                with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-                    result = verify_synthetic_icea_shadow_bridge()
-
-                self.assertEqual(result["status"], FAIL)
-                self.assertFalse(result["governance"][governance_check])
+                checks, governance = _validate_remote_response(unsafe_body)
+                self.assertFalse(governance[governance_check])
                 self.assertIn(
                     governance_check,
-                    {check["name"] for check in result["checks"] if check["status"] == FAIL},
+                    {check["name"] for check in checks if check["status"] == FAIL},
                 )
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
-    def test_network_error_is_controlled_not_verified(self, mock_request):
+    def test_network_error_is_not_attempted_while_contract_is_blocked(self, mock_request):
         mock_request.side_effect = httpx.ConnectError("synthetic connection failure")
 
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            self._verify_blocked()
 
-        self.assertEqual(result["status"], NOT_VERIFIED)
-        self.assertFalse(result["transport"]["reached_icea"])
-        transport = next(check for check in result["checks"] if check["name"] == "icea_transport")
-        self.assertEqual(transport["status"], NOT_VERIFIED)
-        self.assertIn("could not reach", transport["reason"])
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_bridge_service.httpx.request")
-    def test_timeout_is_controlled_not_verified(self, mock_request):
+    def test_timeout_is_not_attempted_while_contract_is_blocked(self, mock_request):
         mock_request.side_effect = httpx.ReadTimeout("synthetic timeout")
 
         with patch.dict(os.environ, BRIDGE_ENV, clear=False):
-            result = verify_synthetic_icea_shadow_bridge()
+            self._verify_blocked()
 
-        self.assertEqual(result["status"], NOT_VERIFIED)
-        transport = next(check for check in result["checks"] if check["name"] == "icea_transport")
-        self.assertEqual(transport["status"], NOT_VERIFIED)
-        self.assertIn("timed out", transport["reason"])
+        mock_request.assert_not_called()
 
     @patch("backend.api.icea_shadow_verification.IceaBridgeRemoteService.submit_score")
     def test_non_local_endpoint_requires_explicit_test_confirmation(self, mock_submit):
