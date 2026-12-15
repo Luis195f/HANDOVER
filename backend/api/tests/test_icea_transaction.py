@@ -62,7 +62,7 @@ class IceaTransactionFlowRegressionTests(TestCase):
 
     @patch('backend.api.views._create_audit_event_for_transaction', autospec=True)
     @patch('backend.api.views._post_transaction_to_fhir')
-    def test_successful_transaction_preserves_icea_side_effect_order(self, mock_fhir_post, _mock_audit):
+    def test_successful_transaction_skips_legacy_icea_side_effects(self, mock_fhir_post, _mock_audit):
         order: list[str] = []
         mock_fhir_post.return_value = build_fhir_response()
 
@@ -94,12 +94,12 @@ class IceaTransactionFlowRegressionTests(TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(order, ['outbox', 'persist', 'snapshot', 'bridge'])
+        self.assertEqual(order, [])
 
     @patch('backend.api.icea_transaction.logger')
     @patch('backend.api.views._create_audit_event_for_transaction', autospec=True)
     @patch('backend.api.views._post_transaction_to_fhir')
-    def test_successful_transaction_keeps_clinical_201_when_bundle_record_persistence_fails(
+    def test_successful_transaction_does_not_enter_legacy_bundle_persistence(
         self,
         mock_fhir_post,
         _mock_audit,
@@ -138,7 +138,5 @@ class IceaTransactionFlowRegressionTests(TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(order, ['outbox', 'persist', 'snapshot', 'bridge'])
-        mock_logger.exception.assert_called_once_with(
-            'ICEA bundle persistence failed after successful clinical transaction',
-        )
+        self.assertEqual(order, [])
+        mock_logger.exception.assert_not_called()

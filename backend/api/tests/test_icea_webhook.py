@@ -146,7 +146,7 @@ class IceaWebhookUnitTests(TestCase):
     )
     @patch("backend.api.icea.schedule_icea_outbound_event_delivery")
     @patch("backend.api.icea.sync_pipeline_snapshot_from_outbound_event", side_effect=RuntimeError("snapshot down"))
-    def test_enqueue_keeps_event_queued_when_snapshot_sync_fails(self, _mock_sync, mock_schedule):
+    def test_legacy_enqueue_creates_no_event_even_if_snapshot_sync_would_fail(self, mock_sync, mock_schedule):
         request = self.factory.post(
             "/api/fhir/transaction",
             data={},
@@ -157,11 +157,10 @@ class IceaWebhookUnitTests(TestCase):
 
         event = enqueue_icea_outbound_event_for_transaction(bundle=self.bundle, request=request)
 
-        self.assertIsNotNone(event)
-        event = IceaOutboundEvent.objects.get(request_id="tx-icea-queued")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
-        self.assertEqual(event.request_id, "tx-icea-queued")
-        mock_schedule.assert_called_once_with(event.id)
+        self.assertIsNone(event)
+        self.assertFalse(IceaOutboundEvent.objects.filter(request_id="tx-icea-queued").exists())
+        mock_sync.assert_not_called()
+        mock_schedule.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -322,7 +321,7 @@ class IceaWebhookIntegrationTests(TestCase):
     @patch("backend.api.views._create_audit_event_for_transaction", autospec=True)
     @patch("backend.api.icea_client._post_to_icea")
     @patch("backend.api.views._post_transaction_to_fhir")
-    def test_successful_transaction_creates_outbox_and_posts_webhook(
+    def test_successful_transaction_does_not_create_legacy_outbox(
         self,
         mock_fhir_post,
         mock_icea_post,
@@ -344,15 +343,7 @@ class IceaWebhookIntegrationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 201)
-        event = IceaOutboundEvent.objects.get()
-        self.assertEqual(event.request_id, "tx-icea-001")
-        self.assertEqual(event.idempotency_key, "tx-icea-001")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
-        self.assertIsNone(event.last_http_status)
-        self.assertEqual(event.bundle_id, "bundle-tx-001")
-        self.assertEqual(event.patient_id, "pat-001")
-        self.assertEqual(event.unit_id, "icu-a")
-        self.assertIsNone(event.delivered_at)
+        self.assertEqual(IceaOutboundEvent.objects.count(), 0)
         mock_icea_post.assert_not_called()
         self.assertEqual(mock_fhir_post.call_count, 1)
 
@@ -516,21 +507,7 @@ class IceaWebhookIntegrationTests(TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        event = IceaOutboundEvent.objects.get(request_id="tx-icea-005")
-        self.assertEqual(event.idempotency_key, "tx-icea-005")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
-        self.assertEqual(event.attempts, 0)
-        self.assertIsNone(event.last_attempt_at)
-        self.assertEqual(event.last_error, "")
-
-        result = attempt_icea_outbound_delivery(event, force=True)
-        event.refresh_from_db()
-
-        self.assertFalse(result.delivered)
-        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
-        self.assertEqual(event.attempts, 0)
-        self.assertIsNone(event.last_attempt_at)
+        self.assertFalse(IceaOutboundEvent.objects.filter(request_id="tx-icea-005").exists())
 
     @patch.dict(
         os.environ,
@@ -544,7 +521,7 @@ class IceaWebhookIntegrationTests(TestCase):
     @patch("backend.api.views._create_audit_event_for_transaction", autospec=True)
     @patch("backend.api.icea_client._post_to_icea")
     @patch("backend.api.views._post_transaction_to_fhir")
-    def test_duplicate_transaction_request_keeps_single_outbox_event(
+    def test_duplicate_transaction_request_creates_no_legacy_outbox(
         self,
         mock_fhir_post,
         mock_icea_post,
@@ -573,7 +550,7 @@ class IceaWebhookIntegrationTests(TestCase):
 
         self.assertEqual(response_a.status_code, 201)
         self.assertEqual(response_b.status_code, 201)
-        self.assertEqual(IceaOutboundEvent.objects.filter(request_id="tx-icea-006").count(), 1)
+        self.assertEqual(IceaOutboundEvent.objects.filter(request_id="tx-icea-006").count(), 0)
         self.assertEqual(mock_fhir_post.call_count, 1)
         mock_icea_post.assert_not_called()
 

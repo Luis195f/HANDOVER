@@ -40,6 +40,25 @@ Las tareas locales de vencimiento y retención siguen aplicándose a registros
 anteriores; no implican un nuevo intento remoto. No se ha habilitado el scoring
 candidato de C20A ni conciliado ningún payload legacy.
 
+La admisión automática del contrato legacy tiene ventana **cero**, también con
+flags antiguos activos, `force`, reintento o payload modificado. Tras confirmar
+FHIR no se crea un backlog ICEA identificativo: el paso técnico local se cierra
+como omitido deliberadamente, sin declarar entrega, recepción ni score ICEA.
+El mismo veto precede a los productores directos de outbox, bridge y snapshot;
+las lecturas locales no actualizan su fecha de retención. Una activación futura
+necesita una ruta de contrato nuevo distinguible y no puede rehabilitar el
+legacy con un flag. Las entregas históricas inciertas conservan su estado hasta
+su vencimiento, sin inferir que fueron o no enviadas.
+
+`prune_sensitive_records` aplica `HANDOVER_TECHNICAL_RETENTION_DAYS` a todos los
+estados ICEA: `created_at` para outbox y eventos; `updated_at` para bridge y
+snapshots. Conserva los registros dentro del plazo y elimina íntegramente los
+vencidos, incluso `queued`, `retry`, `pending` y `running`. No crea huellas,
+recibos sustitutivos ni una barrera de replay basada en el paciente. Esta poda
+solo es segura junto con el veto permanente de admisión legacy. La futura
+reconciliación de operaciones antiguas requiere una decisión de contrato fuera
+de C20B; ni la clave candidata ni `SECRET_KEY` se usan para readmitirlas.
+
 ## Objetivo
 
 HANDOVER construye y entrega un payload analitico trazable hacia ICEA+ **solo despues** de confirmar con exito la transaccion clinica FHIR. El calculo analitico sigue viviendo en ICEA+; HANDOVER no duplica el motor matematico.

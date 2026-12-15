@@ -21,8 +21,14 @@ ICEA_RECEIVER_CONTRACT_UNVERIFIED = 'icea_receiver_contract_unverified'
 ICEA_RECEIVER_CONTRACT_VERIFIED = False  # C20B: no environment or client override.
 
 
+def icea_legacy_admission_blocked() -> bool:
+    # No legacy payload is eligible for automatic readmission, even if a future
+    # receiver gate is opened. A new, distinguishable contract needs its own path.
+    return True
+
+
 def icea_contract_blocked() -> bool:
-    return not ICEA_RECEIVER_CONTRACT_VERIFIED
+    return not ICEA_RECEIVER_CONTRACT_VERIFIED or icea_legacy_admission_blocked()
 
 
 def require_icea_receiver_contract() -> None:

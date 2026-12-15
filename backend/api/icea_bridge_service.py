@@ -16,7 +16,9 @@ from django.http import HttpRequest
 from django.utils import timezone
 
 from backend.api.clinical_storage import ClinicalBundleStorageError, decrypt_bundle_document
-from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked
+from backend.api.icea_client import (
+    ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked, icea_legacy_admission_blocked,
+)
 from backend.api.icea_payload_mapper import CONTRACT_VERSION, SOURCE, build_icea_bridge_payload, compute_payload_hash
 from backend.api.icea_pipeline import (
     IceaPipelineConfigurationError,
@@ -279,6 +281,8 @@ def enqueue_icea_bridge_request_for_transaction(
     request: HttpRequest,
     scoring_mode: str = IceaBridgeRequest.SCORING_MODE_IMMEDIATE,
 ) -> IceaBridgeRequest | None:
+    if icea_legacy_admission_blocked():
+        return None
     settings = load_icea_bridge_settings()
     request_unit_id = str(request.headers.get('X-Unit-Id') or '').strip() or None
     if not settings.enabled or not settings.allows_mode(scoring_mode):
@@ -321,6 +325,8 @@ def enqueue_icea_bridge_request_for_bundle_record(
     scoring_mode: str,
     force_delivery: bool = False,
 ) -> IceaBridgeRequest | None:
+    if icea_legacy_admission_blocked():
+        return None
     if (
         record.status != HandoverBundleRecord.STATUS_SUCCEEDED
         or record.expires_at <= timezone.now()
@@ -364,6 +370,8 @@ def enqueue_icea_bridge_request_for_bundle_record(
     return bridge_request
 
 def _upsert_bridge_request(*, request_id: str, scoring_mode: str, payload: dict[str, Any]) -> IceaBridgeUpsertResult:
+    if icea_legacy_admission_blocked():
+        raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     payload_hash = compute_payload_hash(payload)
     identity = payload.get('identity') if isinstance(payload.get('identity'), dict) else {}
     context = payload.get('context') if isinstance(payload.get('context'), dict) else {}
@@ -506,6 +514,8 @@ def materialize_icea_bridge_requests_if_due(
     *,
     now: datetime.datetime | None = None,
 ) -> QuerySet[IceaBridgeRequest]:
+    if icea_legacy_admission_blocked():
+        return queryset
     now = now or timezone.now()
     settings = load_icea_bridge_settings()
     cutoff = now - datetime.timedelta(seconds=settings.stale_after_seconds)

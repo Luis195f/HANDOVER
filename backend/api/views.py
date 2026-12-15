@@ -61,7 +61,7 @@ from backend.api.icea import (
 from backend.api.icea_bridge_service import (
     _scoring_feature_key, enqueue_icea_bridge_request_for_transaction, load_icea_bridge_settings,
 )
-from backend.api.icea_client import load_icea_webhook_settings
+from backend.api.icea_client import icea_legacy_admission_blocked, load_icea_webhook_settings
 from backend.api.pilot_control import exception_handover_test_enabled, is_pilot_feature_enabled
 from backend.api.icea_pipeline import ensure_pipeline_snapshot_from_bundle
 from backend.api.icea_transaction import (
@@ -627,6 +627,10 @@ def _complete_transaction_side_effects(
                     if audit_query.exists():
                         mark_complete('closure')
 
+        if not completed.get('icea') and icea_legacy_admission_blocked():
+            # The clinical transaction is confirmed; legacy analytics are
+            # deliberately not queued for later delivery.
+            mark_complete('icea')
         if not completed.get('icea'):
             try:
                 persist_successful_transaction_icea_side_effects(

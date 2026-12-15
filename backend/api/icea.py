@@ -18,6 +18,7 @@ from backend.api.icea_client import (
     IceaHTTPStatusError,
     IceaTransportError,
     load_icea_webhook_settings,
+    icea_legacy_admission_blocked,
     require_icea_receiver_contract,
     send_icea_webhook,
 )
@@ -452,6 +453,8 @@ def enqueue_icea_outbound_event_for_transaction(
     bundle: Dict[str, Any],
     request: HttpRequest,
 ) -> IceaOutboundEvent | None:
+    if icea_legacy_admission_blocked():
+        return None
     config = load_icea_webhook_settings()
     if not config.enabled:
         return None

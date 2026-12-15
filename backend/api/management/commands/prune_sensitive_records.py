@@ -93,25 +93,11 @@ class Command(BaseCommand):
         pruned_exception_references = 0
         for shift_id in ExceptionHandoverShift.objects.filter(expires_at__gt=now).values_list('id', flat=True).iterator():
             pruned_exception_references += prune_exception_references(shift_id, now)
-        outbound_deleted, _ = IceaOutboundEvent.objects.filter(
-            created_at__lt=technical_cutoff,
-            status__in=[IceaOutboundEvent.STATUS_DELIVERED, IceaOutboundEvent.STATUS_FAILED],
-        ).delete()
-        bridge_deleted, _ = IceaBridgeRequest.objects.filter(
-            updated_at__lt=technical_cutoff,
-            status__in=[IceaBridgeRequest.STATUS_SCORED, IceaBridgeRequest.STATUS_FAILED, IceaBridgeRequest.STATUS_STALE],
-        ).delete()
-        snapshot_deleted, _ = IceaPipelineSnapshot.objects.filter(
-            updated_at__lt=technical_cutoff,
-            visible_status__in=[
-                IceaPipelineSnapshot.STATUS_ACCEPTED,
-                IceaPipelineSnapshot.STATUS_DELIVERED,
-                IceaPipelineSnapshot.STATUS_SUCCEEDED,
-                IceaPipelineSnapshot.STATUS_FAILED,
-                IceaPipelineSnapshot.STATUS_EMPTY,
-                IceaPipelineSnapshot.STATUS_NOT_CONFIGURED,
-            ],
-        ).delete()
+        # Legacy ICEA admission is closed. Pending statuses are not evidence of
+        # non-delivery; expiry removes the identifying backlog without relabeling it.
+        outbound_deleted, _ = IceaOutboundEvent.objects.filter(created_at__lt=technical_cutoff).delete()
+        bridge_deleted, _ = IceaBridgeRequest.objects.filter(updated_at__lt=technical_cutoff).delete()
+        snapshot_deleted, _ = IceaPipelineSnapshot.objects.filter(updated_at__lt=technical_cutoff).delete()
         event_deleted, _ = IceaPipelineEvent.objects.filter(created_at__lt=technical_cutoff).delete()
 
         self.stdout.write(

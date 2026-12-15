@@ -13,7 +13,9 @@ from django.http import HttpRequest
 from django.utils import timezone
 
 from backend.api.models import IceaOutboundEvent, IceaPipelineEvent, IceaPipelineSnapshot
-from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked
+from backend.api.icea_client import (
+    ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_contract_blocked, icea_legacy_admission_blocked,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -371,7 +373,9 @@ def _extract_patient_id(bundle: dict[str, Any]) -> str:
                 return patient_id.strip()
     return "unknown"
 
-def ensure_pipeline_snapshot_from_bundle(*, bundle: dict[str, Any], request: HttpRequest) -> IceaPipelineSnapshot:
+def ensure_pipeline_snapshot_from_bundle(*, bundle: dict[str, Any], request: HttpRequest) -> IceaPipelineSnapshot | None:
+    if icea_legacy_admission_blocked():
+        return None
     request_id = _extract_request_id(request) or "unknown"
     bundle_id = _extract_bundle_id(bundle, request_id)
     patient_id = _extract_patient_id(bundle)
@@ -448,6 +452,8 @@ def record_status_refresh(
     actor_sub: str = "",
     source: str = "remote-status",
 ) -> IceaPipelineSnapshot | None:
+    if icea_legacy_admission_blocked():
+        return None
     snapshot = resolve_pipeline_snapshot(**selectors)
     parsed = _normalize_status_payload(payload)
     if snapshot is None:
@@ -663,6 +669,8 @@ def serialize_pipeline_event(event: IceaPipelineEvent) -> dict[str, Any]:
     }
 
 def _ensure_snapshot_from_context(selectors: dict[str, str]) -> IceaPipelineSnapshot:
+    if icea_legacy_admission_blocked():
+        raise IceaPipelineConfigurationError(ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     request_id = selectors.get("requestId") or "unknown"
     snapshot, _created = IceaPipelineSnapshot.objects.get_or_create(
         request_id=request_id,
