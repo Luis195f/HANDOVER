@@ -19,6 +19,7 @@ from backend.api.icea_bridge_service import (
     serialize_bridge_summary,
 )
 from backend.api.icea_clinical_feedback import icea_patient_risk_enabled, list_patient_risk_summaries
+from backend.api.icea_client import ICEA_RECEIVER_CONTRACT_UNVERIFIED, icea_legacy_admission_blocked
 from backend.api.icea_pipeline import (
     IceaPipelineConfigurationError,
     IceaPipelineHTTPStatusError,
@@ -388,6 +389,13 @@ class IceaBridgeRetryView(AuthenticatedAPIView):
         record = _active_handover_record_for_bridge_request(bridge_request)
         if record is None:
             return _error_response(detail='Local handover bundle not found.', code='handover_bundle_not_found', status=404)
+
+        if icea_legacy_admission_blocked():
+            return _error_response(
+                detail='Legacy ICEA requests are not admitted for replay.',
+                code=ICEA_RECEIVER_CONTRACT_UNVERIFIED,
+                status=503,
+            )
 
         retriggered = enqueue_icea_bridge_request_for_bundle_record(
             record=record,

@@ -171,6 +171,7 @@ class IceaOutboundEvent(models.Model):
     idempotency_key = models.CharField(max_length=255, db_index=True)
     bundle_id = models.CharField(max_length=255, db_index=True)
     patient_id = models.CharField(max_length=255, db_index=True)
+    patient_key = models.CharField(max_length=70, null=True, blank=True, db_index=True)
     unit_id = models.CharField(max_length=255, db_index=True)
     payload_json = models.JSONField()
     status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_QUEUED, db_index=True)
@@ -286,6 +287,7 @@ class IceaBridgeRequest(models.Model):
     request_id = models.CharField(max_length=255, db_index=True)
     bundle_id = models.CharField(max_length=255, db_index=True)
     patient_id = models.CharField(max_length=255, db_index=True)
+    patient_key = models.CharField(max_length=70, null=True, blank=True, db_index=True)
     unit_id = models.CharField(max_length=255, db_index=True)
     encounter_id = models.CharField(max_length=255, blank=True, db_index=True)
     composition_id = models.CharField(max_length=255, blank=True)
@@ -358,6 +360,7 @@ class IceaPipelineSnapshot(models.Model):
     request_id = models.CharField(max_length=255, unique=True)
     bundle_id = models.CharField(max_length=255, db_index=True)
     patient_id = models.CharField(max_length=255, db_index=True)
+    patient_key = models.CharField(max_length=70, null=True, blank=True, db_index=True)
     unit_id = models.CharField(max_length=255, db_index=True)
     visible_status = models.CharField(
         max_length=32,

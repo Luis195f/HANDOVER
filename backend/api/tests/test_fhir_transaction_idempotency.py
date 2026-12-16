@@ -251,12 +251,13 @@ class FhirTransactionIdempotencyTests(TestCase):
         mock_post.assert_called_once()
 
     @patch('backend.api.views._post_transaction_to_fhir', return_value=build_fhir_response())
-    def test_swallowed_snapshot_failure_remains_pending_then_replay_completes_once(self, mock_post):
-        with patch('backend.api.views.ensure_pipeline_snapshot_from_bundle', side_effect=RuntimeError('storage')):
+    def test_unpersisted_local_audit_remains_pending_then_replay_completes_once(self, mock_post):
+        with patch('backend.api.views._emit_bundle_audit'):
             self.assertEqual(self.post_bundle().status_code, 201)
         record = HandoverBundleRecord.objects.get(request_id='c04-request-001')
         self.assertTrue(record.effects_pending)
-        self.assertFalse(record.effects_completed.get('icea'))
+        self.assertTrue(record.effects_completed.get('icea'))
+        self.assertFalse(record.effects_completed.get('audit_local'))
         closure_count = AuditEvent.objects.filter(event_type='handover_closure_attestation').count()
         self.assertEqual(self.post_bundle().status_code, 201)
         record.refresh_from_db()
@@ -280,17 +281,17 @@ class FhirTransactionIdempotencyTests(TestCase):
 
     @patch('backend.api.views._post_transaction_to_fhir', return_value=build_fhir_response())
     def test_concurrent_succeeded_replay_claims_effects_once(self, mock_post):
-        with patch('backend.api.views.persist_successful_transaction_icea_side_effects', side_effect=RuntimeError('pause')):
+        with patch('backend.api.views._create_audit_event_for_transaction', return_value=False):
             self.assertEqual(self.post_bundle().status_code, 201)
         from backend.api import views
 
-        real_effects = views.persist_successful_transaction_icea_side_effects
+        real_effects = views._create_audit_event_for_transaction
 
         def complete_with_overlap(*args, **kwargs):
             self.assertEqual(self.post_bundle().status_code, 201)
             return real_effects(*args, **kwargs)
 
-        with patch('backend.api.views.persist_successful_transaction_icea_side_effects', side_effect=complete_with_overlap) as effects:
+        with patch('backend.api.views._create_audit_event_for_transaction', side_effect=complete_with_overlap) as effects:
             self.assertEqual(self.post_bundle().status_code, 201)
         self.assertEqual(effects.call_count, 1)
         self.assertFalse(HandoverBundleRecord.objects.get(request_id='c04-request-001').effects_pending)
@@ -298,7 +299,7 @@ class FhirTransactionIdempotencyTests(TestCase):
 
     @patch('backend.api.views._post_transaction_to_fhir', return_value=build_fhir_response())
     def test_worker_recovers_local_effects_after_confirmation_without_client_replay(self, mock_post):
-        with patch('backend.api.views.ensure_pipeline_snapshot_from_bundle', side_effect=RuntimeError('temporary storage')):
+        with patch('backend.api.views._emit_bundle_audit'):
             self.assertEqual(self.post_bundle().status_code, 201)
         record = HandoverBundleRecord.objects.get(request_id='c04-request-001')
         self.assertTrue(record.effects_pending)
@@ -331,7 +332,7 @@ class FhirTransactionIdempotencyTests(TestCase):
 
     @patch('backend.api.views._post_transaction_to_fhir', return_value=build_fhir_response())
     def test_worker_retries_partial_failure_with_backoff_and_no_duplicate_send(self, mock_post):
-        with patch('backend.api.views.ensure_pipeline_snapshot_from_bundle', side_effect=RuntimeError('temporary storage')):
+        with patch('backend.api.views._emit_bundle_audit'):
             self.assertEqual(self.post_bundle().status_code, 201)
             call_command('recover_transaction_effects')
         record = HandoverBundleRecord.objects.get(request_id='c04-request-001')
@@ -352,7 +353,7 @@ class FhirTransactionIdempotencyTests(TestCase):
 
     @patch('backend.api.views._post_transaction_to_fhir', return_value=build_fhir_response())
     def test_stale_lease_is_recovered_but_active_lease_is_not_stolen(self, mock_post):
-        with patch('backend.api.views.ensure_pipeline_snapshot_from_bundle', side_effect=RuntimeError('temporary storage')):
+        with patch('backend.api.views._emit_bundle_audit'):
             self.assertEqual(self.post_bundle().status_code, 201)
         record = HandoverBundleRecord.objects.get(request_id='c04-request-001')
         HandoverBundleRecord.objects.filter(pk=record.pk).update(effects_claimed_at=timezone.now())
@@ -500,7 +501,7 @@ class FhirTransactionIdempotencyTests(TestCase):
         self.assertEqual(bundle, original)
         self.assertEqual(self.post_bundle(bundle).status_code, 200)
         mock_post.assert_called_once()
-        mock_effects.assert_called_once()
+        mock_effects.assert_not_called()
 
     @patch('backend.api.views._post_transaction_to_fhir')
     def test_unproven_or_failed_reconciliation_remains_unknown(self, mock_post):

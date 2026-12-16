@@ -19,9 +19,12 @@ from backend.api.icea import (
     safe_icea_event_summary,
 )
 from backend.api.icea_client import (
+    ICEA_RECEIVER_CONTRACT_UNVERIFIED,
+    IceaClientConfigurationError,
     build_icea_signature_headers,
     build_icea_webhook_body,
     load_icea_webhook_settings,
+    send_icea_webhook,
 )
 from backend.api.models import IceaOutboundEvent
 from backend.api.tests.icea_test_utils import (
@@ -143,7 +146,7 @@ class IceaWebhookUnitTests(TestCase):
     )
     @patch("backend.api.icea.schedule_icea_outbound_event_delivery")
     @patch("backend.api.icea.sync_pipeline_snapshot_from_outbound_event", side_effect=RuntimeError("snapshot down"))
-    def test_enqueue_keeps_event_queued_when_snapshot_sync_fails(self, _mock_sync, mock_schedule):
+    def test_legacy_enqueue_creates_no_event_even_if_snapshot_sync_would_fail(self, mock_sync, mock_schedule):
         request = self.factory.post(
             "/api/fhir/transaction",
             data={},
@@ -154,11 +157,10 @@ class IceaWebhookUnitTests(TestCase):
 
         event = enqueue_icea_outbound_event_for_transaction(bundle=self.bundle, request=request)
 
-        self.assertIsNotNone(event)
-        event = IceaOutboundEvent.objects.get(request_id="tx-icea-queued")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
-        self.assertEqual(event.request_id, "tx-icea-queued")
-        mock_schedule.assert_called_once_with(event.id)
+        self.assertIsNone(event)
+        self.assertFalse(IceaOutboundEvent.objects.filter(request_id="tx-icea-queued").exists())
+        mock_sync.assert_not_called()
+        mock_schedule.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -199,8 +201,10 @@ class IceaWebhookUnitTests(TestCase):
         event.refresh_from_db()
 
         self.assertFalse(result.delivered)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_RETRY)
-        self.assertIsNotNone(event.next_retry_at)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        self.assertEqual(event.attempts, 0)
+        mock_icea_post.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -241,8 +245,10 @@ class IceaWebhookUnitTests(TestCase):
         event.refresh_from_db()
 
         self.assertFalse(result.delivered)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_FAILED)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
         self.assertIsNone(event.next_retry_at)
+        mock_icea_post.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -281,9 +287,11 @@ class IceaWebhookUnitTests(TestCase):
         result = attempt_icea_outbound_delivery(event, force=True)
         event.refresh_from_db()
 
-        self.assertTrue(result.delivered)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_DELIVERED)
-        self.assertIsNotNone(event.delivered_at)
+        self.assertFalse(result.delivered)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        self.assertIsNone(event.delivered_at)
+        mock_icea_post.assert_not_called()
 
 
 class IceaWebhookIntegrationTests(TestCase):
@@ -313,7 +321,7 @@ class IceaWebhookIntegrationTests(TestCase):
     @patch("backend.api.views._create_audit_event_for_transaction", autospec=True)
     @patch("backend.api.icea_client._post_to_icea")
     @patch("backend.api.views._post_transaction_to_fhir")
-    def test_successful_transaction_creates_outbox_and_posts_webhook(
+    def test_successful_transaction_does_not_create_legacy_outbox(
         self,
         mock_fhir_post,
         mock_icea_post,
@@ -335,22 +343,9 @@ class IceaWebhookIntegrationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 201)
-        event = IceaOutboundEvent.objects.get()
-        self.assertEqual(event.request_id, "tx-icea-001")
-        self.assertEqual(event.idempotency_key, "tx-icea-001")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_DELIVERED)
-        self.assertEqual(event.last_http_status, 202)
-        self.assertEqual(event.bundle_id, "bundle-tx-001")
-        self.assertEqual(event.patient_id, "pat-001")
-        self.assertEqual(event.unit_id, "icu-a")
-        self.assertIsNotNone(event.delivered_at)
-        self.assertEqual(mock_icea_post.call_count, 1)
-
-        _, kwargs = mock_icea_post.call_args
-        self.assertEqual(kwargs["content"], build_icea_webhook_body(event.payload_json))
-        self.assertEqual(kwargs["headers"]["Idempotency-Key"], "tx-icea-001")
-        self.assertTrue(kwargs["headers"]["X-ICEA-Signature"].startswith("sha256="))
-        self.assertNotIn("pat-001", kwargs["headers"]["X-ICEA-Signature"])
+        self.assertEqual(IceaOutboundEvent.objects.count(), 0)
+        mock_icea_post.assert_not_called()
+        self.assertEqual(mock_fhir_post.call_count, 1)
 
     @patch.dict(
         os.environ,
@@ -422,10 +417,12 @@ class IceaWebhookIntegrationTests(TestCase):
         event.refresh_from_db()
 
         self.assertFalse(result.delivered)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_RETRY)
-        self.assertEqual(event.last_http_status, 503)
-        self.assertEqual(event.last_error, "temporarily unavailable")
-        self.assertIsNotNone(event.next_retry_at)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        self.assertIsNone(event.last_http_status)
+        self.assertEqual(event.last_error, "")
+        self.assertIsNone(event.next_retry_at)
+        mock_icea_post.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -459,9 +456,10 @@ class IceaWebhookIntegrationTests(TestCase):
         event.refresh_from_db()
 
         self.assertFalse(result.delivered)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_RETRY)
-        self.assertIsNotNone(event.next_retry_at)
-        self.assertEqual(event.last_error, "ConnectTimeout")
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        self.assertIsNone(event.next_retry_at)
+        self.assertEqual(event.last_error, "")
 
         mock_icea_post.side_effect = None
         success_response = Mock()
@@ -474,9 +472,10 @@ class IceaWebhookIntegrationTests(TestCase):
         call_command("flush_icea_outbox", limit=10, force=True)
         event.refresh_from_db()
 
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_DELIVERED)
-        self.assertIsNotNone(event.delivered_at)
-        self.assertEqual(event.attempts, 2)
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        self.assertIsNone(event.delivered_at)
+        self.assertEqual(event.attempts, 0)
+        mock_icea_post.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -508,21 +507,7 @@ class IceaWebhookIntegrationTests(TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        event = IceaOutboundEvent.objects.get(request_id="tx-icea-005")
-        self.assertEqual(event.idempotency_key, "tx-icea-005")
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_RETRY)
-        self.assertEqual(event.attempts, 1)
-        self.assertIsNotNone(event.last_attempt_at)
-        self.assertEqual(event.last_error, "webhook_url_https_required")
-
-        result = attempt_icea_outbound_delivery(event, force=True)
-        event.refresh_from_db()
-
-        self.assertFalse(result.delivered)
-        self.assertEqual(result.status, IceaOutboundEvent.STATUS_FAILED)
-        self.assertEqual(event.status, IceaOutboundEvent.STATUS_FAILED)
-        self.assertEqual(event.attempts, 2)
-        self.assertIsNotNone(event.last_attempt_at)
+        self.assertFalse(IceaOutboundEvent.objects.filter(request_id="tx-icea-005").exists())
 
     @patch.dict(
         os.environ,
@@ -536,7 +521,7 @@ class IceaWebhookIntegrationTests(TestCase):
     @patch("backend.api.views._create_audit_event_for_transaction", autospec=True)
     @patch("backend.api.icea_client._post_to_icea")
     @patch("backend.api.views._post_transaction_to_fhir")
-    def test_duplicate_transaction_request_keeps_single_outbox_event(
+    def test_duplicate_transaction_request_creates_no_legacy_outbox(
         self,
         mock_fhir_post,
         mock_icea_post,
@@ -565,9 +550,9 @@ class IceaWebhookIntegrationTests(TestCase):
 
         self.assertEqual(response_a.status_code, 201)
         self.assertEqual(response_b.status_code, 201)
-        self.assertEqual(IceaOutboundEvent.objects.filter(request_id="tx-icea-006").count(), 1)
+        self.assertEqual(IceaOutboundEvent.objects.filter(request_id="tx-icea-006").count(), 0)
         self.assertEqual(mock_fhir_post.call_count, 1)
-        self.assertEqual(mock_icea_post.call_count, 1)
+        mock_icea_post.assert_not_called()
 
     @patch.dict(
         os.environ,
@@ -598,14 +583,20 @@ class IceaWebhookIntegrationTests(TestCase):
             },
         )
 
-        with self.assertLogs("backend.api.icea", level="INFO") as captured:
-            attempt_icea_outbound_delivery(event)
+        with patch("backend.api.icea.logger") as logger:
+            result = attempt_icea_outbound_delivery(event)
+        self.assertEqual(result.detail, ICEA_RECEIVER_CONTRACT_UNVERIFIED)
+        event.refresh_from_db()
+        self.assertEqual(event.status, IceaOutboundEvent.STATUS_QUEUED)
+        logger.assert_not_called()
+        mock_icea_post.assert_not_called()
 
-        joined = "\n".join(captured.output)
-        self.assertNotIn("Sensitive Patient Narrative", joined)
-        self.assertNotIn("super-secret-token", joined)
-        self.assertNotIn("pat-007", joined)
-        self.assertIn("icea_outbound_delivery", joined)
+    def test_direct_client_rejects_before_http(self):
+        config = load_icea_webhook_settings()
+        with patch("backend.api.icea_client._post_to_icea") as post:
+            with self.assertRaisesRegex(IceaClientConfigurationError, ICEA_RECEIVER_CONTRACT_UNVERIFIED):
+                send_icea_webhook({"patientId": "synthetic"}, settings_obj=config, idempotency_key="test")
+        post.assert_not_called()
 
 
 

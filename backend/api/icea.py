@@ -13,10 +13,13 @@ from django.http import HttpRequest
 from django.utils import timezone
 
 from backend.api.icea_client import (
+    ICEA_RECEIVER_CONTRACT_UNVERIFIED,
     IceaClientConfigurationError,
     IceaHTTPStatusError,
     IceaTransportError,
     load_icea_webhook_settings,
+    icea_legacy_admission_blocked,
+    require_icea_receiver_contract,
     send_icea_webhook,
 )
 from backend.api.icea_observability import safe_outbox_event_summary, technical_hash
@@ -339,6 +342,10 @@ def _mark_failed(event: IceaOutboundEvent, *, detail: str, http_status: int | No
 
 
 def attempt_icea_outbound_delivery(event: IceaOutboundEvent, *, force: bool = False) -> IceaDeliveryResult:
+    try:
+        require_icea_receiver_contract()
+    except IceaClientConfigurationError:
+        return IceaDeliveryResult(delivered=False, status='blocked', detail=ICEA_RECEIVER_CONTRACT_UNVERIFIED)
     config = load_icea_webhook_settings()
     if not config.enabled:
         return IceaDeliveryResult(delivered=False, status="disabled", detail="webhook_disabled")
@@ -425,6 +432,10 @@ def _deliver_event_in_thread(event_id: int, force: bool) -> None:
 
 
 def schedule_icea_outbound_event_delivery(event_id: int, *, force: bool = False) -> None:
+    try:
+        require_icea_receiver_contract()
+    except IceaClientConfigurationError:
+        return
     if _running_tests():
         deliver_icea_outbound_event(event_id, force=force)
         return
@@ -442,6 +453,8 @@ def enqueue_icea_outbound_event_for_transaction(
     bundle: Dict[str, Any],
     request: HttpRequest,
 ) -> IceaOutboundEvent | None:
+    if icea_legacy_admission_blocked():
+        return None
     config = load_icea_webhook_settings()
     if not config.enabled:
         return None
